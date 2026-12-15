@@ -3,7 +3,7 @@
 
 using namespace AscendC;
 
-// A3 PA_NZ packet layout. One K/V head per rank, one specialization per local Q head count.
+// A3 PA_NZ packet layout. One specialization per supported local (Q, KV) head count.
 constexpr int KV_ROWS = 32, HEAD_DIM = 256, BLOCK_SIZE = 128;
 constexpr int QUERY_ROWS = 48;
 constexpr int CORES = 40;
@@ -37,8 +37,8 @@ __aicore__ inline GlobalTensor<T> gm(GM_ADDR p) {
   t.SetGlobalBuffer((__gm__ T*)p);
   return t;
 }
-template <int QUERY_HEADS>
-__global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page,
+template <int QUERY_HEADS, int KV_HEADS>
+__aicore__ inline void qfa_quant_cache_tile(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page,
                                                   GM_ADDR pos, GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd,
                                                   GM_ADDR vc, uint32_t tokens, uint32_t pitch, uint32_t numPages) {
   TPipe pipe;
@@ -56,22 +56,24 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
   auto QO = gm<int8_t>(qo), KC = gm<int8_t>(kc), VC = gm<int8_t>(vc);
   auto QS = gm<float>(qs), KD = gm<float>(kd), VS = gm<float>(vs);
   auto P = gm<int64_t>(page), S = gm<int64_t>(pos);
-  uint32_t nk = (tokens + KV_ROWS - 1) / KV_ROWS, nq = QUERY_HEADS * ((tokens + QUERY_ROWS - 1) / QUERY_ROWS);
-  DataCopyPad(sv, VS, DataCopyExtParams{1, 4, 0, 0, 0}, DataCopyPadExtParams<float>{false, 0, 0, 0});
+  uint32_t nk = KV_HEADS * ((tokens + KV_ROWS - 1) / KV_ROWS);
+  uint32_t nq = QUERY_HEADS * ((tokens + QUERY_ROWS - 1) / QUERY_ROWS);
+  DataCopyPad(sv, VS, DataCopyExtParams{1, KV_HEADS * sizeof(float), 0, 0, 0}, DataCopyPadExtParams<float>{false, 0, 0, 0});
   PipeBarrier<PIPE_ALL>();
-  float divisor = sv.GetValue(0);
   // Separate vector-to-DMA dependencies for each input/output buffer.
   for (int i = 0; i < 2; i++) {
     SetFlag<HardEvent::V_MTE2>(i);
     SetFlag<HardEvent::MTE3_V>(i);
   }
-  // Q tiles cover one head over QUERY_ROWS tokens; K/V tiles cover KV_ROWS sequential input rows.
+  // Each tile covers one head over QUERY_ROWS or KV_ROWS consecutive tokens.
   // The queue crosses all three phases without a global pipeline barrier.
   uint32_t round = 0;
   for (uint32_t task = GetBlockIdx(); task < nq + nk * 2; task += GetBlockNum(), round++) {
     bool query = task < nq, value = task >= nq + nk;
-    uint32_t head = task % QUERY_HEADS;
-    uint32_t start = query ? (task / QUERY_HEADS) * QUERY_ROWS : (value ? task - nq - nk : task - nq) * KV_ROWS;
+    uint32_t phase_task = query ? task : task - (value ? nq + nk : nq);
+    uint32_t phase_heads = query ? QUERY_HEADS : KV_HEADS;
+    uint32_t head = phase_task % phase_heads;
+    uint32_t start = (phase_task / phase_heads) * (query ? QUERY_ROWS : KV_ROWS);
     uint32_t tile = query ? QUERY_ROWS : KV_ROWS;
     uint32_t rows = tokens - start < tile ? tokens - start : tile, size = rows * HEAD_DIM;
     int slot = round & 1;
@@ -86,10 +88,14 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
       DataCopy(src, Q[(start * QUERY_HEADS + head) * HEAD_DIM],
                DataCopyParams{static_cast<uint16_t>(rows), BF16_BLOCKS, (QUERY_HEADS - 1) * BF16_BLOCKS, 0});
     else {
-      if (value)
-        DataCopy(src, V[start * HEAD_DIM], size);
-      else
-        DataCopy(src, K[start * HEAD_DIM], size);
+      auto input = value ? V : K;
+      if constexpr (KV_HEADS == 1) {
+        DataCopy(src, input[start * HEAD_DIM], size);
+      } else {
+        DataCopy(src, input[(start * KV_HEADS + head) * HEAD_DIM],
+                 DataCopyParams{static_cast<uint16_t>(rows), BF16_BLOCKS,
+                                (KV_HEADS - 1) * BF16_BLOCKS, 0});
+      }
       DataCopyExtParams cp{1, rows * 8, 0, 0, 0};
       DataCopyPad(pages, P[start], cp, DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
       DataCopyPad(positions, S[start], cp, DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
@@ -127,7 +133,7 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
         PipeBarrier<PIPE_V>();
       }
     } else {
-      Duplicate(tmp, divisor, size);
+      Duplicate(tmp, sv.GetValue(head), size);
       PipeBarrier<PIPE_V>();
       Div(x, x, tmp, size);
       PipeBarrier<PIPE_V>();
@@ -158,13 +164,13 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
       for (uint32_t j = 0; j < rows; j++) {
         int64_t block = pages.GetValue(j), offset = positions.GetValue(j);
         if (block < 0 || block >= numPages || offset < 0 || offset >= BLOCK_SIZE) continue;
-        int64_t addr = block * pitch + offset * 32;
+        int64_t addr = block * pitch + head * BLOCK_SIZE * HEAD_DIM + offset * DMA_BYTES;
         DataCopyParams nz{8, 1, 0, BLOCK_SIZE - 1};
         if (value)
           DataCopy(VC[addr], dst[j * HEAD_DIM], nz);
         else {
           DataCopy(KC[addr], dst[j * HEAD_DIM], nz);
-          DataCopyPad(KD[block * (pitch / 4) + offset], kdup[j * 8], DataCopyExtParams{1, 4, 0, 0, 0});
+          DataCopyPad(KD[block * (pitch / sizeof(float)) + head * BLOCK_SIZE + offset], kdup[j * 8], DataCopyExtParams{1, 4, 0, 0, 0});
         }
       }
     }
@@ -175,26 +181,67 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
     WaitFlag<HardEvent::MTE3_V>(i);
   }
 }
+
+extern "C" __global__ __aicore__ void qfa_quant_cache_2q_1kv(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page, GM_ADDR pos,
+    GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd, GM_ADDR vc,
+    uint32_t tokens, uint32_t pitch, uint32_t numPages) {
+  qfa_quant_cache_tile<2, 1>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch, numPages);
+}
+
+extern "C" __global__ __aicore__ void qfa_quant_cache_4q_1kv(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page, GM_ADDR pos,
+    GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd, GM_ADDR vc,
+    uint32_t tokens, uint32_t pitch, uint32_t numPages) {
+  qfa_quant_cache_tile<4, 1>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch, numPages);
+}
+
+extern "C" __global__ __aicore__ void qfa_quant_cache_8q_1kv(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page, GM_ADDR pos,
+    GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd, GM_ADDR vc,
+    uint32_t tokens, uint32_t pitch, uint32_t numPages) {
+  qfa_quant_cache_tile<8, 1>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch, numPages);
+}
+
+extern "C" __global__ __aicore__ void qfa_quant_cache_16q_1kv(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page, GM_ADDR pos,
+    GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd, GM_ADDR vc,
+    uint32_t tokens, uint32_t pitch, uint32_t numPages) {
+  qfa_quant_cache_tile<16, 1>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch, numPages);
+}
+
+extern "C" __global__ __aicore__ void qfa_quant_cache_16q_2kv(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page, GM_ADDR pos,
+    GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd, GM_ADDR vc,
+    uint32_t tokens, uint32_t pitch, uint32_t numPages) {
+  qfa_quant_cache_tile<16, 2>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch, numPages);
+}
+
 extern "C" void launch_qfa_quant_cache(void* stream, uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* vs, uint8_t* page,
                                        uint8_t* pos, uint8_t* qo, uint8_t* qs, uint8_t* kc, uint8_t* kd, uint8_t* vc,
-                                       uint32_t tokens, uint32_t pitch, uint32_t numPages, uint32_t heads) {
+                                       uint32_t tokens, uint32_t pitch, uint32_t numPages, uint32_t heads, uint32_t kvHeads) {
+  if (kvHeads == 2) {
+    qfa_quant_cache_16q_2kv<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc,
+                                                       tokens, pitch, numPages);
+    return;
+  }
   if (heads == 2) {
-    qfa_quant_cache_kernel<2><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+    qfa_quant_cache_2q_1kv<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
                                                          pitch, numPages);
     return;
   }
   if (heads == 4) {
-    qfa_quant_cache_kernel<4><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+    qfa_quant_cache_4q_1kv<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
                                                          pitch, numPages);
     return;
   }
   if (heads == 8) {
-    qfa_quant_cache_kernel<8><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+    qfa_quant_cache_8q_1kv<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
                                                          pitch, numPages);
     return;
   }
   if (heads == 16) {
-    qfa_quant_cache_kernel<16><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+    qfa_quant_cache_16q_1kv<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
                                                          pitch, numPages);
     return;
   }
