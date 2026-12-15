@@ -52,7 +52,7 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
-QFA_FUSED_HEADS = ((2, 1, 256), (4, 1, 256), (8, 1, 256), (16, 1, 256))
+QFA_FUSED_HEADS = ((2, 1, 256), (4, 1, 256), (8, 1, 256), (16, 1, 256), (16, 2, 256))
 QFA_FUSED_BLOCK_SIZE = 128
 
 
@@ -407,6 +407,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             k_nz, _, _ = kv_cache
             if (
                 self._fused_quant_cache
+                and n > 0
                 and k_nz.shape[3] == QFA_FUSED_BLOCK_SIZE
                 and k_nz.stride(0) % QFA_INT8_NZ_DIM_FRAG == 0
                 and k_nz.storage_offset() % QFA_INT8_NZ_DIM_FRAG == 0

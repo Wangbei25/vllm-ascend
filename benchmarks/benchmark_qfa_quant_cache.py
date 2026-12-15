@@ -20,16 +20,16 @@ BLOCK_SIZE = 128
 HEAD_DIM = 256
 
 
-def benchmark(n, offset, repeats, v_scale, heads):
+def benchmark(n, offset, repeats, v_scale, heads, kv_heads):
     # Match a large packet pool. Compare the entire allocation, including unused slots.
-    pitch = qfa_int8_page_size_bytes(1, BLOCK_SIZE, HEAD_DIM)
+    pitch = qfa_int8_page_size_bytes(kv_heads, BLOCK_SIZE, HEAD_DIM)
     raw = torch.full((NUM_BLOCKS * pitch,), 13, dtype=torch.int8, device="npu")
-    cache = qfa_int8_paged_cache_views(raw, NUM_BLOCKS, 1, HEAD_DIM, BLOCK_SIZE)
+    cache = qfa_int8_paged_cache_views(raw, NUM_BLOCKS, kv_heads, HEAD_DIM, BLOCK_SIZE)
     slots = torch.arange(n) + offset
     pages = torch.randperm(NUM_BLOCKS - 1)[slots // BLOCK_SIZE] + 1
     ix = pages.npu(), (slots % BLOCK_SIZE).npu()
-    q, k, v = [torch.randn(n, h, HEAD_DIM, dtype=torch.bfloat16).npu() for h in [heads, 1, 1]]
-    vs = torch.tensor([v_scale], device="npu")
+    q, k, v = [torch.randn(n, h, HEAD_DIM, dtype=torch.bfloat16).npu() for h in (heads, kv_heads, kv_heads)]
+    vs = torch.tensor([v_scale, v_scale * 2][:kv_heads], device="npu")
     impl = object.__new__(AscendQFA3Int8Impl)
     impl.kv_sharing_target_layer_name = None
     meta = SimpleNamespace(
@@ -91,9 +91,9 @@ def benchmark(n, offset, repeats, v_scale, heads):
 
         k[0].zero_()
         q[0].zero_()
-        vs.fill_(1.0)
+        vs.copy_(torch.tensor([1.0, 2.0][:kv_heads], device=vs.device))
         v[..., :8].copy_(
-            torch.tensor([-256, -128, -2.5, -1.5, 0.5, 1.5, 127, 256], dtype=v.dtype).npu().expand(n, 1, 8)
+            torch.tensor([-256, -128, -2.5, -1.5, 0.5, 1.5, 127, 256], dtype=v.dtype).npu().expand(n, kv_heads, 8) * vs.view(1, kv_heads, 1).to(v.dtype)
         )
 
         ix[1].copy_(BLOCK_SIZE - 1 - ix[1])
@@ -117,12 +117,15 @@ if __name__ == "__main__":
     parser.add_argument("--offset", type=int, choices=range(BLOCK_SIZE), default=0, metavar="SLOT")
     parser.add_argument("--v-scale", type=float, default=0.081)
     parser.add_argument("--heads", type=int, choices=(2, 4, 8, 16), default=16)
+    parser.add_argument("--kv-heads", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
+    if args.kv_heads == 2 and args.heads != 16:
+        parser.error("--kv-heads 2 requires --heads 16")
     torch.npu.set_device(0)
     if not get_current_hardware_profile().supports(HardwareCapability.QFA_QUANT_CACHE) or not enable_custom_op():
         raise RuntimeError("Requires A3 with custom kernels enabled")
     torch.manual_seed(args.seed)
-    print(f"Q heads: {args.heads}")
+    print(f"Q heads: {args.heads}, KV heads: {args.kv_heads}")
     print("units tokens offset [split, fused]")
     for tokens in (4, 16, 128, 256, 512, 1024, 4096, 8192):
-        benchmark(tokens, args.offset, args.repeats, args.v_scale, args.heads)
+        benchmark(tokens, args.offset, args.repeats, args.v_scale, args.heads, args.kv_heads)
