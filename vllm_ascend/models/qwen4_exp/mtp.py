@@ -14,6 +14,7 @@
 
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
+from copy import copy
 from typing import Any
 
 import regex as re
@@ -31,6 +32,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
 
+from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+
 _MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
 
 
@@ -46,7 +49,7 @@ def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
         return
 
     architectures = set(draft_model_config.architectures or ())
-    if "Qwen4ExpMTP" not in architectures:
+    if QWEN4_MTP_ARCHITECTURES.isdisjoint(architectures):
         return
 
     draft_text_config = draft_model_config.hf_text_config
@@ -141,6 +144,17 @@ def _make_draft_vllm_config(
     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
     # graph capture cannot retain an undersized cache.
     _align_qwen4_exp_mtp_position_cache(vllm_config)
+    if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
+        vllm_config.cache_config, "use_kda_recoverssm", False
+    ):
+        # Qwen4 MTP has only QSA self-attention layers and no GDN/Mamba state.
+        # Isolate target ReplaySSM flags before upstream replace(..., model_config=draft)
+        # re-runs VllmConfig.validate_mamba_cached_kernel on the draft architecture.
+        draft_cache_config = copy(vllm_config.cache_config)
+        draft_cache_config.use_replayssm = False
+        draft_cache_config.use_kda_recoverssm = False
+        vllm_config = copy(vllm_config)
+        vllm_config.cache_config = draft_cache_config
     if num_mtp_layers is None:
         draft_vllm_config = _upstream_make_draft_vllm_config(
             vllm_config,
