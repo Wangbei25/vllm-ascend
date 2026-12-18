@@ -46,6 +46,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
@@ -108,6 +109,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         for layer in self._remote_ple_layers:
             layer.ngram_embedding.clear_prepared_rows()
         return model_inputs
+
+    def initialize_kv_cache(self, kv_cache_config: Any, block_tables: Any) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         metadata = super().prepare_attn(*args, **kwargs)
