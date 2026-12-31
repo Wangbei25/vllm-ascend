@@ -166,3 +166,21 @@ def test_mega_prefill_pool_is_shared_only_on_its_replay_stream(monkeypatch):
     assert MegaPrefillGraphPool().acquire(device) == (2, 0)
     stream.npu_stream = 10
     assert pool.acquire(device) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "backend,layerwise,expected",
+    [("memcache", True, "thread_local"), ("memcache", False, "global"), ("mooncake", True, "global")],
+)
+def test_mega_prefill_capture_isolates_memcache_threads(backend, layerwise, expected):
+    from vllm_ascend.attention.mega_gdn_prefill import _prefill_capture_mode
+
+    mooncake = {"kv_connector": "MooncakeConnectorV2"}
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_connector_extra_config": {"backend": backend, "use_layerwise": layerwise},
+    }
+    transfer = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [mooncake, store]})
+    assert _prefill_capture_mode(transfer) == expected
+    assert _prefill_capture_mode(NS(**mooncake)) == "global"
+    assert _prefill_capture_mode(None) == "global"
