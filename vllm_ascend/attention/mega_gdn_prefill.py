@@ -82,6 +82,21 @@ class MegaPrefillGraph:
     pool: tuple[int, int]
 
 
+def _prefill_capture_mode(transfer) -> str:
+    # TODO: Drop thread-local capture once Memcache prefetch no longer issues
+    # synchronous SDMA status reads on its background threads.
+    # They are independent of this layer's graph, but global capture rejects
+    # those reads (ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT, 107030).
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+        get_layerwise_ascend_store_config,
+    )
+
+    store = get_layerwise_ascend_store_config(transfer)
+    if store and store.get("backend") == "memcache":
+        return "thread_local"
+    return "global"
+
+
 def _run_prefill_graph(
     layer,
     hidden_states: torch.Tensor,
@@ -127,7 +142,8 @@ def _run_prefill_graph(
         graph = torch.npu.NPUGraph()
         # Inputs and outputs live outside the capture. Only temporary storage
         # can alias across layers and buckets on the same replay stream.
-        with torch.npu.graph(graph, pool=pool):
+        mode = _prefill_capture_mode(layer.vllm_config.kv_transfer_config)
+        with torch.npu.graph(graph, pool=pool, capture_error_mode=mode):
             prefill(hidden_states, buffers.initial, buffers, target=output)
         entry = MegaPrefillGraph(graph, addresses, pool)
         graphs[key] = entry
